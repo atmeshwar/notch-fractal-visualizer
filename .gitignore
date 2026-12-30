@@ -1,0 +1,7 @@
+# macOS build artifacts
+macos/*.app/
+macos/NotchFractalVisualizer
+.DS_Store
+*.log
+*.swp
+.build/

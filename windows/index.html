@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Notch Fractal Visualizer (WebGL / Windows)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #06070a;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      color: #f4f4f8;
+      user-select: none;
+    }
+    canvas {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      display: block;
+    }
+    .notch-pill {
+      position: fixed;
+      top: 0;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(10, 11, 16, 0.92);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-top: none;
+      border-radius: 0 0 22px 22px;
+      padding: 8px 18px 10px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      backdrop-filter: blur(14px);
+      z-index: 20;
+      transition: opacity 0.25s ease;
+    }
+    .notch-pill button {
+      background: rgba(255, 255, 255, 0.12);
+      color: #fff;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+      border-radius: 999px;
+      padding: 5px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .notch-pill button:hover { background: rgba(255, 255, 255, 0.22); }
+    .control-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      color: rgba(244, 244, 248, 0.85);
+    }
+    input[type="range"] { width: 84px; accent-color: #f59e0b; cursor: pointer; }
+    select {
+      background: rgba(255, 255, 255, 0.1);
+      color: #fff;
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      border-radius: 8px;
+      padding: 3px 6px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .telemetry {
+      font-variant-numeric: tabular-nums;
+      font-size: 11px;
+      color: rgba(244, 244, 248, 0.72);
+      min-width: 112px;
+      text-align: right;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="glcanvas"></canvas>
+
+  <div class="notch-pill" id="hud">
+    <button id="audioBtn">Capture System / Tab Audio</button>
+    <div class="control-group">
+      <span>Opacity</span>
+      <input id="opacitySlider" type="range" min="0.1" max="1" step="0.02" value="0.9" />
+      <span id="opacityVal">90%</span>
+    </div>
+    <div class="control-group">
+      <select id="themeSelect">
+        <option value="0">Fractal Fire</option>
+        <option value="1">Iridescent Prism</option>
+      </select>
+    </div>
+    <button id="fsBtn" title="Toggle Fullscreen">⛶</button>
+    <div class="telemetry" id="stats">116 BPM · Note A</div>
+  </div>
+
+  <script>
+    const canvas = document.getElementById('glcanvas');
+    const gl = canvas.getContext('webgl', { alpha: true, antialias: false });
+    const audioBtn = document.getElementById('audioBtn');
+    const opacitySlider = document.getElementById('opacitySlider');
+    const opacityVal = document.getElementById('opacityVal');
+    const themeSelect = document.getElementById('themeSelect');
+    const fsBtn = document.getElementById('fsBtn');
+    const statsEl = document.getElementById('stats');
+
+    const vsSource = `
+      attribute vec2 a_pos;
+      void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }
+    `;
+
+    const fsSource = `
+      precision highp float;
+      uniform vec2 u_resolution;
+      uniform vec2 u_c;
+      uniform vec2 u_anchor;
+      uniform float u_zoom;
+      uniform float u_volSize;
+      uniform float u_bpmAngle;
+      uniform float u_colorCycle;
+      uniform float u_opacity;
+      uniform float u_theme;
+      uniform vec4 u_audio; // bass, mid, treble, rms
+
+      vec2 mul_c(vec2 a, vec2 b) {
+        return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
+      }
+
+      vec3 hsv2rgb(vec3 c) {
+        vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+        vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+        return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+      }
+
+      vec2 eval_julia(vec2 z, vec2 c) {
+        for (int i = 0; i < 160; i++) {
+          z = mul_c(z, z) + c;
+          float r2 = dot(z, z);
+          if (r2 > 10000.0) {
+            float logZn = 0.5 * log(r2);
+            float nu = log(max(1e-5, logZn / log(2.0))) / log(2.0);
+            float smoothI = max(0.0, float(i) + 1.0 - nu);
+            return vec2(pow(smoothI * 0.5, 0.5) * 0.15, smoothI);
+          }
+        }
+        return vec2(1.0, 160.0);
+      }
+
+      void main() {
+        // Flip Y so top-center behaves like the MacBook notch origin
+        vec2 px = vec2(gl_FragCoord.x, u_resolution.y - gl_FragCoord.y);
+        vec2 origin = vec2(u_resolution.x * 0.5, 16.0);
+        vec2 rel = px - origin;
+        float yNorm = clamp(max(0.0, rel.y) / max(1.0, u_resolution.y), 0.0, 1.2);
+
+        // Pinched thin tendrils emerging from top-center notch & flaring outward with volume
+        float pinch = mix(1.85 - u_volSize * 0.35, 1.0, smoothstep(0.0, 0.36, yNorm));
+        float refScale = min(u_resolution.x, u_resolution.y);
+        vec2 st = rel / max(1.0, refScale);
+        vec2 fanned = vec2(st.x * pinch, st.y - 0.50);
+
+        float rot = sin(u_bpmAngle) * 0.24;
+        float cr = cos(rot), sr = sin(rot);
+        fanned = vec2(fanned.x * cr - fanned.y * sr, fanned.x * sr + fanned.y * cr);
+
+        float volumeScale = mix(1.42, 0.72, u_volSize);
+        float viewScale = (2.35 * volumeScale) / max(0.5, u_zoom);
+        float anchorBlend = clamp((u_zoom - 1.0) / 2.2, 0.0, 0.92);
+        vec2 z = fanned * viewScale + u_anchor * anchorBlend;
+
+        vec2 jRes = eval_julia(z, u_c);
+        float x = jRes.x;
+        float smoothI = jRes.y;
+
+        vec3 rgb;
+        if (u_theme < 0.5) {
+          float rInt = 0.68 + u_audio.x * 2.35;
+          float gInt = 0.36 + u_audio.y * 1.15;
+          float bInt = 0.18 + u_audio.z * 0.95;
+          rgb = vec3(x * rInt, x * gInt, x * bInt);
+          rgb += vec3(1.0, 0.88, 0.72) * smoothstep(0.62, 1.15, x) * 0.30;
+        } else {
+          float hue = fract(0.58 + smoothI * 0.018 + u_colorCycle + u_audio.x * 0.18);
+          float sat = mix(0.88, 0.35, smoothstep(0.72, 1.15, x));
+          rgb = hsv2rgb(vec3(hue, sat, clamp(x * (1.35 + u_audio.w * 0.45), 0.0, 1.35)));
+        }
+
+        float topMask = smoothstep(-10.0, 24.0, rel.y);
+        float alpha = clamp((smoothstep(0.18, 0.56, x) + smoothstep(0.14, 0.38, x) * 0.32) * topMask, 0.0, 0.96) * u_opacity;
+        gl_FragColor = vec4(clamp(rgb, 0.0, 1.0) * alpha, alpha);
+      }
+    `;
+
+    function compile(type, src) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      return s;
+    }
+
+    const prog = gl.createProgram();
+    gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSource));
+    gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSource));
+    gl.linkProgram(prog);
+    gl.useProgram(prog);
+
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+    const posLoc = gl.getAttribLocation(prog, 'a_pos');
+    gl.enableVertexAttribArray(posLoc);
+    gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+
+    const loc = {
+      res: gl.getUniformLocation(prog, 'u_resolution'),
+      c: gl.getUniformLocation(prog, 'u_c'),
+      anchor: gl.getUniformLocation(prog, 'u_anchor'),
+      zoom: gl.getUniformLocation(prog, 'u_zoom'),
+      volSize: gl.getUniformLocation(prog, 'u_volSize'),
+      bpmAngle: gl.getUniformLocation(prog, 'u_bpmAngle'),
+      colorCycle: gl.getUniformLocation(prog, 'u_colorCycle'),
+      opacity: gl.getUniformLocation(prog, 'u_opacity'),
+      theme: gl.getUniformLocation(prog, 'u_theme'),
+      audio: gl.getUniformLocation(prog, 'u_audio'),
+    };
+
+    let audioCtx = null, analyser = null, freqData = null, prevMag = null;
+    const noteNames = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+    let onsetHistory = [], smoothBPM = 116, bpmTimer = 0, bpmBeats = 0, zoomPhase = 0, colorPhase = 0;
+    let smoothVol = 0.45, trackPeak = 0.14, smoothC = [-0.7885, 0], smoothAnchor = [0, 0];
+    let smoothBass = 0, smoothMid = 0, smoothTreble = 0, smoothRMS = 0, detectedNote = 'A';
+    let lastTime = performance.now();
+
+    function resize() {
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      canvas.width = Math.floor(window.innerWidth * dpr);
+      canvas.height = Math.floor(window.innerHeight * dpr);
+      gl.viewport(0, 0, canvas.width, canvas.height);
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    opacitySlider.addEventListener('input', () => {
+      opacityVal.textContent = Math.round(parseFloat(opacitySlider.value) * 100) + '%';
+    });
+
+    fsBtn.addEventListener('click', () => {
+      if (!document.fullscreenElement) document.documentElement.requestFullscreen();
+      else document.exitFullscreen();
+    });
+
+    audioBtn.addEventListener('click', async () => {
+      try {
+        const stream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+        });
+        const audioTracks = stream.getAudioTracks();
+        if (!audioTracks.length) {
+          alert('Please check "Share system audio" or "Share tab audio" in the picker.');
+          stream.getTracks().forEach(t => t.stop());
+          return;
+        }
+        stream.getVideoTracks().forEach(t => t.stop());
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const src = audioCtx.createMediaStreamSource(new MediaStream(audioTracks));
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 2048;
+        analyser.smoothingTimeConstant = 0.15;
+        src.connect(analyser);
+        freqData = new Uint8Array(analyser.frequencyBinCount);
+        prevMag = new Float32Array(analyser.frequencyBinCount);
+        audioBtn.textContent = 'Live Audio Active';
+      } catch (e) {
+        console.error(e);
+      }
+    });
+
+    function estimateBPM() {
+      const n = onsetHistory.length;
+      if (n < 120) return;
+      let mean = onsetHistory.reduce((a, b) => a + b, 0) / n;
+      const centered = onsetHistory.map(v => v - mean);
+      let bestBPM = smoothBPM, bestScore = -1;
+      for (let bpm = 70; bpm <= 175; bpm++) {
+        const lag = Math.round((60 / bpm) * 60);
+        if (lag < 18 || lag >= n - 24) continue;
+        let r1 = 0;
+        for (let i = 0; i < n - lag; i++) r1 += centered[i] * centered[i + lag];
+        r1 /= (n - lag);
+        const z = (bpm - 118) / 42;
+        const score = Math.max(0, r1) * (0.72 + 0.28 * Math.exp(-0.5 * z * z));
+        if (score > bestScore) { bestScore = score; bestBPM = bpm; }
+      }
+      if (bestScore > 1e-6) smoothBPM += (bestBPM - smoothBPM) * 0.22;
+    }
+
+    function frame(now) {
+      const dt = Math.min(0.05, Math.max(0.004, (now - lastTime) / 1000));
+      lastTime = now;
+
+      let pitchNorm = 0.5, chromaAngle = 0, tension = 0.45, vol = 0.42;
+
+      if (analyser && freqData) {
+        analyser.getByteFrequencyData(freqData);
+        const sr = audioCtx.sampleRate;
+        const binHz = sr / analyser.fftSize;
+        let bass = 0, bc = 0, mid = 0, mc = 0, treb = 0, tc = 0, sqSum = 0, flux = 0;
+        const chroma = new Float64Array(12);
+        let chromaTot = 0, pNum = 0, pDen = 0;
+
+        for (let b = 1; b < freqData.length; b++) {
+          const m = freqData[b] / 255;
+          const hz = b * binHz;
+          sqSum += m * m;
+          const diff = m - prevMag[b];
+          if (diff > 0 && hz >= 35 && hz <= 4000) flux += diff * (hz < 380 ? 1.4 : 0.5);
+          prevMag[b] = m;
+
+          if (hz >= 24 && hz < 260) { bass += m; bc++; }
+          else if (hz >= 260 && hz < 2200) { mid += m; mc++; }
+          else if (hz >= 2200 && hz < 12000) { treb += m; tc++; }
+
+          if (hz >= 65 && hz <= 2093 && m > 0.02) {
+            const midi = 69 + 12 * Math.log2(hz / 440);
+            const pc = ((Math.round(midi) % 12) + 12) % 12;
+            const pw = m * m;
+            chroma[pc] += pw; chromaTot += pw;
+            pNum += Math.log2(hz) * pw; pDen += pw;
+          }
+        }
+        const rms = Math.sqrt(sqSum / freqData.length);
+        trackPeak = rms > trackPeak ? trackPeak * 0.8 + rms * 0.2 : Math.max(0.06, trackPeak * Math.exp(-dt * 0.07));
+        vol = Math.min(1, Math.pow(rms / Math.max(0.06, trackPeak * 0.92), 0.78));
+
+        const aFast = 1 - Math.exp(-dt * 12);
+        smoothBass += ((bc ? bass / bc : 0) - smoothBass) * aFast;
+        smoothMid += ((mc ? mid / mc : 0) - smoothMid) * aFast;
+        smoothTreble += ((tc ? treb / tc : 0) - smoothTreble) * aFast;
+        smoothRMS += (rms - smoothRMS) * aFast;
+
+        if (chromaTot > 1e-6) {
+          let cc = 0, cs = 0, topPC = 0, topV = 0, active = 0;
+          for (let pc = 0; pc < 12; pc++) {
+            const w = chroma[pc] / chromaTot;
+            cc += Math.cos(pc * Math.PI / 6) * w;
+            cs += Math.sin(pc * Math.PI / 6) * w;
+            if (chroma[pc] > topV) { topV = chroma[pc]; topPC = pc; }
+            if (w > 0.09) active++;
+          }
+          chromaAngle = Math.atan2(cs, cc);
+          detectedNote = noteNames[topPC];
+          tension = Math.min(1, active / 6);
+        }
+        if (pDen > 1e-6) {
+          const hzAvg = Math.pow(2, pNum / pDen);
+          pitchNorm = Math.min(1, Math.max(0, (Math.log2(hzAvg) - Math.log2(80)) / (Math.log2(1600) - Math.log2(80))));
+        }
+
+        onsetHistory.push(flux);
+        if (onsetHistory.length > 360) onsetHistory.shift();
+        bpmTimer += dt;
+        if (bpmTimer >= 0.45) { bpmTimer = 0; estimateBPM(); }
+      } else {
+        // Gentle idle preview before clicking Capture Audio
+        const t = now * 0.001;
+        pitchNorm = 0.5 + 0.35 * Math.sin(t * 0.6);
+        chromaAngle = Math.sin(t * 0.35) * 2.0;
+        vol = 0.45 + 0.25 * Math.sin(t * 0.9);
+        smoothBass = 0.4 + 0.3 * Math.max(0, Math.sin(t * 3.8));
+        smoothMid = 0.45; smoothTreble = 0.3; smoothRMS = vol;
+      }
+
+      // 1. LIVE BPM -> SPEED
+      const dBeats = dt * (smoothBPM / 60);
+      bpmBeats += dBeats;
+      zoomPhase = (zoomPhase + dBeats / 32) % 1;
+      colorPhase = (colorPhase + dBeats / 16) % 1;
+      const zCurve = zoomPhase < 0.72
+        ? (() => { const u = zoomPhase / 0.72; return u * u * (3 - 2 * u); })()
+        : (() => { const u = (zoomPhase - 0.72) / 0.28; return 1 - u * u * (3 - 2 * u); })();
+      const zoomFactor = Math.pow(5.6, zCurve);
+
+      // 2. VOLUME -> SIZE
+      const volRate = vol > smoothVol ? 10 : 4;
+      smoothVol += (Math.max(0.08, vol) - smoothVol) * (1 - Math.exp(-dt * volRate));
+
+      // 3. TUNE -> SHAPE
+      const rC = 0.77 + tension * 0.032;
+      const y = Math.PI + Math.sin((pitchNorm - 0.5) * 1.45 + chromaAngle * 0.38 + Math.sin(bpmBeats * Math.PI / 8) * 0.18) * (Math.PI * 0.52);
+      const tC = [rC * Math.cos(y), rC * Math.sin(y)];
+      const sA = 1 - Math.exp(-dt * 4.8);
+      smoothC[0] += (tC[0] - smoothC[0]) * sA;
+      smoothC[1] += (tC[1] - smoothC[1]) * sA;
+
+      const dRe = 1 - 4 * smoothC[0], dIm = -4 * smoothC[1];
+      const dMag = Math.hypot(dRe, dIm);
+      const sRe = Math.sqrt(Math.max(0, (dMag + dRe) * 0.5));
+      const sIm = (dIm >= 0 ? 1 : -1) * Math.sqrt(Math.max(0, (dMag - dRe) * 0.5));
+      const aX = Math.max(-0.85, Math.min(0.85, 0.5 * (1 + sRe) * 0.78));
+      const aY = Math.max(-0.85, Math.min(0.85, 0.5 * sIm * 0.78));
+      smoothAnchor[0] += (aX - smoothAnchor[0]) * (1 - Math.exp(-dt * 3.5));
+      smoothAnchor[1] += (aY - smoothAnchor[1]) * (1 - Math.exp(-dt * 3.5));
+
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.uniform2f(loc.res, canvas.width, canvas.height);
+      gl.uniform2f(loc.c, smoothC[0], smoothC[1]);
+      gl.uniform2f(loc.anchor, smoothAnchor[0], smoothAnchor[1]);
+      gl.uniform1f(loc.zoom, zoomFactor);
+      gl.uniform1f(loc.volSize, smoothVol);
+      gl.uniform1f(loc.bpmAngle, (bpmBeats * Math.PI / 4) % (Math.PI * 2));
+      gl.uniform1f(loc.colorCycle, colorPhase);
+      gl.uniform1f(loc.opacity, parseFloat(opacitySlider.value));
+      gl.uniform1f(loc.theme, parseFloat(themeSelect.value));
+      gl.uniform4f(loc.audio, smoothBass, smoothMid, smoothTreble, smoothRMS);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+      statsEl.textContent = `${Math.round(smoothBPM)} BPM · Note ${detectedNote}`;
+      requestAnimationFrame(frame);
+    }
+
+    requestAnimationFrame(frame);
+  </script>
+</body>
+</html>
